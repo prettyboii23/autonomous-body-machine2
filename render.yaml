@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: autonomous-body-dual-bridge
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: GOOGLE_GENAI_USE_VERTEXAI
+        value: "FALSE"
+      - key: GEMINI_MODEL
+        value: "gemini-2.5-flash"
+      - key: HEART_INTERVAL_SEC
+        value: "60"
+      - key: MAX_CONCURRENT_WORKERS
+        value: "2"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DUAL_BRIDGE_API_KEY
+        sync: false
+      - key: NTFY_TOPIC
+        sync: false
