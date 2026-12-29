@@ -2,6 +2,25 @@
 
 24/7 autonomous multi-agent system with a **Brain** (Gemini, OpenRouter free models, or built-in offline rules + SQLite + Hops & Learn), **Heart** (async 24/7 pacemaker + `ntfy.sh` iPhone alerts + self-keepalive), **Workers** (Playwright 3-Hop Navigator, Playwright Scout, API/Webhook, Memory Synthesizer), **Lil Bots** (self-optimizing skill patchers), and **Dual Bridge** (FastAPI REST + FastMCP `/mcp`).
 
+## Live setup (already running)
+- **Body (Render Free):** https://autonomous-body-machine.onrender.com — open https://autonomous-body-machine.onrender.com/health and look for `"status":"alive"`.
+- **Hourly worker (this repo):** `.github/workflows/playwright_hops_cron.yml` — **24x7 Playwright Hops & Learn Worker**. Every hour at minute 7 UTC it runs a 3-hop Playwright burst from `HOP_SEED_URL`, wakes the Body, and posts the learning to `POST /bridge/peer-sync`. Manual run: **Actions → 24x7 Playwright Hops & Learn Worker → Run workflow**.
+- **Login:** GitHub OIDC (`id-token: write`). No bridge key is stored in GitHub.
+
+## Repository secrets (this repo)
+- `DUAL_BRIDGE_URL` = `https://autonomous-body-machine.onrender.com` (no trailing slash)
+- `HOP_SEED_URL` = starting page for the 3 hops (for example `https://news.ycombinator.com`)
+- `DUAL_BRIDGE_API_KEY` — optional. Add it only when you deploy a separate Render service from this repo; when present it replaces GitHub OIDC.
+
+## Optional: deploy this repo as its own Render Free service
+Render Free gives 750 instance hours per month per workspace. The live Body already uses almost all of them, so two always-on free services would run out of hours. If you want a separate `autonomous-body-dual-bridge` service instead:
+
+1. Suspend the old `autonomous-body-machine` service in Render first.
+2. Open https://render.com/deploy?repo=https://github.com/prettyboii23/autonomous-body-machine2 and tap **Apply**.
+3. Enter `DUAL_BRIDGE_API_KEY` (32+ letters and numbers) and `NTFY_TOPIC`, then wait for **Live** at https://autonomous-body-dual-bridge.onrender.com/health.
+4. In this repo: set `DUAL_BRIDGE_URL` to the new URL and add `DUAL_BRIDGE_API_KEY` with the same key.
+5. Optional AI brain: add `OPENROUTER_API_KEY` (free at https://openrouter.ai/settings/keys, no card, uses `openrouter/free`) or `GEMINI_API_KEY` in Render → Environment. No key = built-in offline rules (`"brain_online":false`).
+
 ## Files Included
 - `autonomous_body_machine.py` — Full Brain, Heart, Workers, Lil Bots & Dual Bridge server
 - `requirements.txt` — Python 3.11+ dependencies
@@ -13,30 +32,7 @@
 - `other_ai_dual_bridge_prompt.md` — Copy-paste handoff prompt for a Peer AI co-builder
 - `.env.example` — Environment variable reference
 
-## Keys you need (2 + optional AI)
-
-| Name | Where it goes | How to get it |
-| --- | --- | --- |
-| `DUAL_BRIDGE_API_KEY` | Render (asked at Blueprint creation) and GitHub secret | Your own long key (letters and numbers, 32+ characters). |
-| `NTFY_TOPIC` | Render (asked at Blueprint creation) and the ntfy app | A private topic name. In the free ntfy app: tap `+`, enter the topic, tap **Subscribe**. |
-| AI key (optional) | Render → Environment, after the first deploy | No key? The Body runs on built-in offline rules. Free workaround when Google asks for billing verification: `OPENROUTER_API_KEY` from https://openrouter.ai/settings/keys (no card, uses `openrouter/free`). `GEMINI_API_KEY` from https://aistudio.google.com/apikey also works. |
-
-## 1. Deploy on Render Free (1-tap Blueprint)
-1. Open https://render.com/deploy?repo=https://github.com/prettyboii23/autonomous-body-machine2 in Safari and sign in with GitHub.
-2. Tap **Apply** when Render shows the `autonomous-body-dual-bridge` service (`plan: free`).
-3. Paste `DUAL_BRIDGE_API_KEY` and `NTFY_TOPIC` when Render asks, then tap **Apply**.
-4. Wait ~3–5 minutes for the Docker build to show **Live**. Open `https://autonomous-body-dual-bridge.onrender.com/health` in Safari and look for `"status":"alive"`. `"brain_online"` is `false` until you add an AI key. `"self_keepalive"` is `true` on Render, and `"self_keepalive_pings"` grows every 10 minutes.
-5. Optional: add `OPENROUTER_API_KEY` (or `GEMINI_API_KEY`) in Render → your service → **Environment** → **Save Changes** to turn the Brain online. `"brain_online"` becomes `true`.
-
-## 2. Turn on the hourly Playwright worker
-1. Open https://github.com/prettyboii23/autonomous-body-machine2/settings/secrets/actions and add 3 repository secrets:
-   - `DUAL_BRIDGE_URL` = `https://autonomous-body-dual-bridge.onrender.com` (no trailing slash)
-   - `DUAL_BRIDGE_API_KEY` = the exact same key you entered in Render
-   - `HOP_SEED_URL` = any starting webpage URL (for example `https://news.ycombinator.com`)
-2. Open the **Actions** tab → **24x7 Playwright Hops & Learn Worker** → **Run workflow** to test a live 3-hop run immediately.
-3. The worker runs every hour at minute 7 UTC. It wakes Render Free first (cold start can take ~60 seconds), then posts the learning to `/bridge/peer-sync`.
-
-## 3. Quick test locally
+## Quick test locally
 ```bash
 python3 smoke_test.py
 ```
