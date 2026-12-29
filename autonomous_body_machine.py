@@ -39,6 +39,8 @@ import logging
 import os
 import secrets
 import time
+
+import httpx2
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -66,6 +68,11 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
 logger = logging.getLogger("autonomous_body")
+
+BRAIN_OFFLINE_PREFIX = "[BRAIN-OFFLINE-HEURISTIC]"
+
+# Values an operator may type into a dashboard field to leave an optional key empty.
+_PLACEHOLDER_KEYS = frozenset({"", "none", "offline", "unset", "skip", "disabled"})
 
 
 # =============================================================================
@@ -448,32 +455,69 @@ class BodyMemoryStore:
 # =============================================================================
 
 class BrainCortex:
-    """Central reasoning organ that plans, scores Hops, and embeds learnings body-wide."""
+    """Central reasoning organ that plans, scores Hops, and embeds learnings body-wide.
+
+    Backends, in order:
+      1. Gemini via GEMINI_API_KEY (free AI Studio key, optional).
+      2. Any OpenAI-compatible endpoint via OPENROUTER_API_KEY (or LLM_API_KEY) + LLM_MODEL,
+         for example OpenRouter free models (no bank card needed). This is the free workaround
+         for Google accounts that cannot create a Gemini key.
+      3. Offline heuristics: no key at all. The Body still runs.
+    """
 
     def __init__(self, memory: BodyMemoryStore) -> None:
         self.memory = memory
-        api_key = resolve_secret("GEMINI_API_KEY")
-        self.model_id = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-        self._client = (
-            genai.Client(
-                api_key=api_key,
+        self._client: genai.Client | None = None
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+        self._breaker_threshold = 3
+        self._breaker_cooldown_sec = 60.0
+        self._timeout_sec = float(os.getenv("BRAIN_TIMEOUT_SEC", "30") or 30)
+
+        gemini_key = resolve_secret("GEMINI_API_KEY").strip()
+        gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        if gemini_key.lower() not in _PLACEHOLDER_KEYS:
+            self._client = genai.Client(
+                api_key=gemini_key,
                 http_options=genai_types.HttpOptions(api_version="v1beta"),
             )
-            if api_key
-            else None
-        )
 
-    async def think(self, system_role: str, prompt: str) -> str:
-        """Async Gemini call using AI Studio free tier (v1beta)."""
-        if not self._client:
-            return (
-                "[BRAIN-OFFLINE-HEURISTIC] GEMINI_API_KEY not set; "
-                f"processed objective locally: {prompt[:240]}"
+        llm_key = (resolve_secret("LLM_API_KEY") or resolve_secret("OPENROUTER_API_KEY")).strip()
+        self._llm_api_key = "" if llm_key.lower() in _PLACEHOLDER_KEYS else llm_key
+        self._llm_base_url = os.getenv("LLM_BASE_URL", "https://openrouter.ai/api/v1").strip().rstrip("/")
+        self._llm_model = os.getenv("LLM_MODEL", "openrouter/free").strip()
+        self._llm_ready = bool(self._llm_api_key and self._llm_base_url and self._llm_model)
+
+        if self._client is not None:
+            self.backend = "gemini"
+            self.model_id = gemini_model
+        elif self._llm_ready:
+            self.backend = "openai_compatible"
+            self.model_id = self._llm_model
+            logger.info("Brain LLM backend: openai_compatible (model=%s).", self.model_id)
+        else:
+            self.backend = "offline_heuristic"
+            self.model_id = "offline-heuristic"
+            logger.warning(
+                "No GEMINI_API_KEY or OPENROUTER_API_KEY set; Brain runs in offline heuristic mode."
             )
 
-        directives = await self.memory.get_recent_directives(limit=5)
+    @property
+    def online(self) -> bool:
+        return self._client is not None or self._llm_ready
+
+    @property
+    def circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    async def compose(self, system_role: str, prompt: str, temperature: float = 0.3) -> str | None:
+        """Call the active LLM. Return None when offline, the circuit is open, or the call fails."""
+        if not self.online or self.circuit_open:
+            return None
+
+        directives = await self.memory.get_recent_directives(limit=8)
         embedded_context = "\n".join(
-            f"- ({d['directive_key']}, conf={d['confidence']:.2f}): {d['directive_text']}"
+            f"- ({d['directive_key']}, conf={float(d['confidence']):.2f}): {d['directive_text']}"
             for d in directives
         )
         full_system = (
@@ -482,18 +526,102 @@ class BrainCortex:
             f"{embedded_context or 'None yet.'}"
         )
 
-        def _sync_generate() -> str:
-            resp = self._client.models.generate_content(
-                model=self.model_id,
-                contents=prompt,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=full_system,
-                    temperature=0.3,
-                ),
-            )
-            return (resp.text or "").strip()
+        try:
+            if self._client is not None:
 
-        return await asyncio.to_thread(_sync_generate)
+                def _sync_generate() -> str:
+                    resp = self._client.models.generate_content(
+                        model=self.model_id,
+                        contents=prompt,
+                        config=genai_types.GenerateContentConfig(
+                            system_instruction=full_system,
+                            temperature=temperature,
+                        ),
+                    )
+                    return (resp.text or "").strip()
+
+                text = await asyncio.wait_for(asyncio.to_thread(_sync_generate), timeout=self._timeout_sec)
+            else:
+                text = await asyncio.wait_for(
+                    self._call_openai_compatible(full_system, prompt, temperature),
+                    timeout=self._timeout_sec,
+                )
+            if not text:
+                raise RuntimeError("LLM returned an empty response")
+            self._consecutive_failures = 0
+            self._circuit_open_until = 0.0
+            return text
+        except Exception as exc:
+            self._consecutive_failures += 1
+            if self._consecutive_failures >= self._breaker_threshold:
+                self._circuit_open_until = time.monotonic() + self._breaker_cooldown_sec
+                logger.warning(
+                    "Brain circuit opened for %.0fs after %d failures: %s",
+                    self._breaker_cooldown_sec,
+                    self._consecutive_failures,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "Brain call failed (%d/%d): %s",
+                    self._consecutive_failures,
+                    self._breaker_threshold,
+                    exc,
+                )
+            return None
+
+    async def _call_openai_compatible(
+        self, system_instruction: str, prompt: str, temperature: float
+    ) -> str:
+        """Call any OpenAI-compatible /chat/completions endpoint (OpenRouter free models, Groq, ...)."""
+        headers = {
+            "Authorization": f"Bearer {self._llm_api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "Autonomous Body Machine",
+        }
+        payload = {
+            "model": self._llm_model,
+            "messages": [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+        }
+        async with httpx2.AsyncClient(timeout=self._timeout_sec) as client:
+            response = await client.post(
+                f"{self._llm_base_url}/chat/completions",
+                headers=headers,
+                content=json.dumps(payload),
+            )
+            response.raise_for_status()
+            data = response.json()
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"LLM response had no choices: {str(data)[:200]}")
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text", "")) for part in content if isinstance(part, dict)
+            )
+        return str(content or "").strip()
+
+    async def think(self, system_role: str, prompt: str) -> str:
+        """Compose an answer, or return a clearly marked local heuristic when no LLM is available."""
+        text = await self.compose(system_role, prompt)
+        if text is not None:
+            return text
+        compact = " ".join(prompt.split())[:240]
+        return f"{BRAIN_OFFLINE_PREFIX} processed objective locally: {compact}"
+
+    @staticmethod
+    def _heuristic_directive(result: WorkerResult) -> str:
+        best = max(result.hops, key=lambda hop: hop.signal_score)
+        rule = (
+            f"For {result.worker_type} missions, follow high-signal links such as "
+            f"{best.discovered_target} found from {best.source} "
+            f"(signal {best.signal_score:.2f}). {best.extracted_insight[:180]}"
+        )
+        return " ".join(rule.split())[:600]
 
     async def embed_hops_into_body(self, result: WorkerResult) -> str:
         """Distill Hop discoveries into a permanent Brain directive embedded across workers."""
@@ -503,7 +631,7 @@ class BrainCortex:
             f"Hop {h.hop_depth} ({h.signal_score:.2f}): {h.source} -> {h.discovered_target} | {h.extracted_insight}"
             for h in result.hops
         )
-        distilled = await self.think(
+        distilled = await self.compose(
             system_role=(
                 "You are the Brain Cortex of an autonomous 24/7 agent body. "
                 "Distill multi-hop discoveries into ONE concise, reusable operational rule "
@@ -511,9 +639,14 @@ class BrainCortex:
             ),
             prompt=f"Mission {result.mission_id} discoveries:\n{hop_lines}",
         )
+        if not distilled:
+            distilled = self._heuristic_directive(result)
         avg_score = sum(h.signal_score for h in result.hops) / len(result.hops)
-        directive_key = f"hop_rule_{result.worker_type}_{int(time.time()) % 10000}"
-        await self.memory.upsert_directive(directive_key, distilled, round(avg_score, 3))
+        digest = hashlib.sha1(hop_lines.encode("utf-8")).hexdigest()[:8]
+        directive_key = f"hop_rule_{result.worker_type}_{digest}"
+        await self.memory.upsert_directive(
+            directive_key, " ".join(distilled.split())[:600], round(float(avg_score), 3)
+        )
         return distilled
 
 
@@ -813,7 +946,7 @@ class HeartPulse:
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self.interval_sec = int(os.getenv("HEART_INTERVAL_SEC", "60"))
-        self.ntfy_topic = os.getenv("NTFY_TOPIC", "")
+        self.ntfy_topic = resolve_secret("NTFY_TOPIC")
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._pacemaker_loop(), name="heart_pacemaker")
@@ -966,14 +1099,51 @@ async def trigger_lil_bots() -> dict[str, Any]:
 mcp_http_app = mcp_bridge.http_app(path="/")
 
 
+keepalive_state: dict[str, Any] = {"enabled": False, "pings": 0}
+
+
+async def self_keepalive_loop() -> None:
+    """Ping our own public /health so Render Free stays awake even if the hourly cron is late."""
+    base = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    try:
+        interval = float(os.getenv("SELF_KEEPALIVE_SEC", "600") or 600)
+    except ValueError:
+        interval = 600.0
+    if not base or interval <= 0:
+        return
+    keepalive_state["enabled"] = True
+    url = f"{base}/health"
+    logger.info("Self keepalive enabled: GET %s every %ss.", url, int(interval))
+    async with httpx2.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                response = await client.get(url)
+                keepalive_state["pings"] += 1
+                if response.status_code != 200:
+                    logger.warning("Self keepalive got HTTP %s", response.status_code)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Self keepalive ping skipped: %s", exc)
+
+
 @asynccontextmanager
 async def body_lifespan(app: FastAPI):
     await memory_store.init()
     await heart_pulse.start()
-    async with mcp_http_app.lifespan(app):
-        yield
-    await heart_pulse.stop()
-    await memory_store.close()
+    keepalive_task = asyncio.create_task(self_keepalive_loop(), name="self_keepalive")
+    try:
+        async with mcp_http_app.lifespan(app):
+            yield
+    finally:
+        keepalive_task.cancel()
+        try:
+            await keepalive_task
+        except asyncio.CancelledError:
+            pass
+        await heart_pulse.stop()
+        await memory_store.close()
 
 
 app = FastAPI(
@@ -1009,8 +1179,15 @@ def require_bridge_key(x_api_key: str | None = Header(default=None)) -> None:
 async def health() -> dict[str, Any]:
     return {
         "status": "alive",
+        "version": app.version,
         "beats": heart_pulse.status.beats,
         "queued": heart_pulse.status.queued_missions,
+        "brain_online": brain_cortex.online,
+        "brain_backend": brain_cortex.backend,
+        "brain_model": brain_cortex.model_id,
+        "ntfy_configured": bool(heart_pulse.ntfy_topic),
+        "self_keepalive": bool(keepalive_state["enabled"]),
+        "self_keepalive_pings": int(keepalive_state["pings"]),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
