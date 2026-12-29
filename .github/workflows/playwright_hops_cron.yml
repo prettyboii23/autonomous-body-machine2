@@ -6,9 +6,15 @@ name: 24x7 Playwright Hops & Learn Worker
 #     the learning to the Dual Bridge (POST /bridge/peer-sync, action=inject_learning).
 #   - Manual runs (GitHub Mobile or web: Actions -> Run workflow): optional seed_url / objective.
 #
+# Authentication: the job mints a short-lived GitHub OIDC token (permissions: id-token: write)
+# and sends it as "Authorization: Bearer <token>". The Body verifies the signature, audience
+# (autonomous-body-machine), repository, branch (refs/heads/main), and event (schedule or
+# workflow_dispatch). No bridge key is stored in GitHub. If the optional DUAL_BRIDGE_API_KEY
+# secret exists (for a separate service deployed from this repo), it is sent as x-api-key instead.
+#
 # Repository secrets:
 #   DUAL_BRIDGE_URL     = https://<your-service>.onrender.com   (no trailing slash)   [required]
-#   DUAL_BRIDGE_API_KEY = the same value as DUAL_BRIDGE_API_KEY in Render             [required]
+#   DUAL_BRIDGE_API_KEY = optional; when present it replaces GitHub OIDC
 #   HOP_SEED_URL        = starting page for the 3 hops (default https://news.ycombinator.com)
 
 on:
@@ -29,6 +35,10 @@ concurrency:
   group: playwright-hops-worker
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   playwright-hop-burst:
     runs-on: ubuntu-latest
@@ -37,32 +47,68 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Check bridge secrets
+      - name: Check bridge settings
+        id: secrets
         env:
           DUAL_BRIDGE_URL: ${{ secrets.DUAL_BRIDGE_URL }}
           DUAL_BRIDGE_API_KEY: ${{ secrets.DUAL_BRIDGE_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ -z "$DUAL_BRIDGE_URL" ] || [ -z "$DUAL_BRIDGE_API_KEY" ]; then
-            echo "::error::Missing repository secret DUAL_BRIDGE_URL or DUAL_BRIDGE_API_KEY"
-            exit 1
+          if [ -z "$DUAL_BRIDGE_URL" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Missing repository secret DUAL_BRIDGE_URL"
+              exit 1
+            fi
+            echo "::notice::DUAL_BRIDGE_URL is not set yet; skipping this scheduled run."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$DUAL_BRIDGE_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Mint GitHub OIDC token for the Bridge
+        id: oidc
+        if: steps.secrets.outputs.ok == 'true' && steps.secrets.outputs.has_key != 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::GitHub OIDC is not available for this job. Keep 'permissions: id-token: write' or set DUAL_BRIDGE_API_KEY."
+            exit 1
+          fi
+          response="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=autonomous-body-machine")"
+          token="$(printf '%s' "$response" | jq -r '.value // empty')"
+          if [ -z "$token" ]; then
+            echo "::error::GitHub did not return an OIDC token"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+          echo "OIDC token minted (audience=autonomous-body-machine, valid only for this job)."
+
       - name: Set up Python 3.12
+        if: steps.secrets.outputs.ok == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install Playwright & httpx2
+        if: steps.secrets.outputs.ok == 'true'
         run: |
           pip install --upgrade pip
           pip install "playwright>=1.66.1" httpx2
           playwright install --with-deps chromium
 
       - name: Wake Dual Bridge & Execute 3-Hop Playwright Burst
+        if: steps.secrets.outputs.ok == 'true'
         env:
           DUAL_BRIDGE_URL: ${{ secrets.DUAL_BRIDGE_URL }}
           DUAL_BRIDGE_API_KEY: ${{ secrets.DUAL_BRIDGE_API_KEY }}
+          OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
           HOP_SEED_URL: ${{ github.event.inputs.seed_url || secrets.HOP_SEED_URL || 'https://news.ycombinator.com' }}
           HOP_OBJECTIVE: ${{ github.event.inputs.objective || 'Discover high-signal links, trends, and opportunities' }}
         run: |
@@ -71,9 +117,21 @@ jobs:
           from playwright.async_api import async_playwright
 
           bridge_url = os.environ["DUAL_BRIDGE_URL"].rstrip("/")
-          api_key = os.environ["DUAL_BRIDGE_API_KEY"]
+          api_key = os.environ.get("DUAL_BRIDGE_API_KEY", "")
+          oidc_token = os.environ.get("OIDC_TOKEN", "")
           seed_url = os.environ["HOP_SEED_URL"]
-          objective = os.environ["HOP_OBJECTIVE"]
+          objective = os.environ.get("HOP_OBJECTIVE") or "Discover high-signal links, trends, and opportunities"
+
+          if api_key:
+              auth_headers = {"x-api-key": api_key}
+              auth_mode = "repository secret DUAL_BRIDGE_API_KEY"
+          elif oidc_token:
+              auth_headers = {"Authorization": f"Bearer {oidc_token}"}
+              auth_mode = "GitHub OIDC bearer token"
+          else:
+              raise RuntimeError("No authentication available (no key secret and no OIDC token)")
+          print("Auth:", auth_mode)
+          print("Seed:", seed_url)
 
           async def wake_bridge(client):
               """Wake Render Free (cold start can take ~60s) and confirm /health answers."""
@@ -120,7 +178,7 @@ jobs:
                   await wake_bridge(client)
                   resp = await client.post(
                       f"{bridge_url}/bridge/peer-sync",
-                      headers={"x-api-key": api_key},
+                      headers={**auth_headers, "Content-Type": "application/json"},
                       json={
                           "peer_ai_name": "github_actions_playwright_worker",
                           "action": "inject_learning",
