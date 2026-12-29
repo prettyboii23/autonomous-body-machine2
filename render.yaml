@@ -1,12 +1,33 @@
+# Render Blueprint — free plan only ($0, no card).
+# Deploy from iPhone: https://render.com/deploy?repo=https://github.com/prettyboii23/autonomous-body-machine2
+# Blueprint creation asks for two values: DUAL_BRIDGE_API_KEY and NTFY_TOPIC.
+# An AI brain key is optional: without one the Body runs on built-in offline rules.
+# Add a free AI key later in Render -> your service -> Environment:
+#   - OPENROUTER_API_KEY = free key from https://openrouter.ai/settings/keys (no card; model defaults to openrouter/free)
+#     or GEMINI_API_KEY = free Google AI Studio key (some Google accounts are asked for billing verification)
+#
+# Notes:
+# - Render Free spins down after ~15 minutes without traffic. The Body pings its own /health
+#   every 10 minutes (RENDER_EXTERNAL_URL is set by Render automatically), and the GitHub Actions
+#   workflow wakes /health before every hourly run.
+# - Render Free has an ephemeral filesystem, so body_memory.db resets on deploy/restart.
 services:
   - type: web
     name: autonomous-body-dual-bridge
     runtime: docker
     plan: free
+    region: oregon
     dockerfilePath: ./Dockerfile
+    dockerContext: .
     healthCheckPath: /health
     autoDeploy: true
     envVars:
+      - key: DUAL_BRIDGE_API_KEY
+        sync: false
+      - key: NTFY_TOPIC
+        sync: false
+      # Optional AI keys are left out here so Blueprint creation asks for only two values.
+      # Add GEMINI_API_KEY or OPENROUTER_API_KEY (plus optional LLM_MODEL) in the Render dashboard.
       - key: GOOGLE_GENAI_USE_VERTEXAI
         value: "FALSE"
       - key: GEMINI_MODEL
@@ -15,9 +36,5 @@ services:
         value: "60"
       - key: MAX_CONCURRENT_WORKERS
         value: "2"
-      - key: GEMINI_API_KEY
-        sync: false
-      - key: DUAL_BRIDGE_API_KEY
-        sync: false
-      - key: NTFY_TOPIC
-        sync: false
+      - key: BODY_DB_PATH
+        value: /app/body_memory.db

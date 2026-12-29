@@ -1,8 +1,19 @@
 name: 24x7 Playwright Hops & Learn Worker
 
+# Free GitHub Actions worker for the Autonomous Body Machine (autonomous-body-machine2).
+#   - Every hour (minute 7, not :00, because GitHub delays or drops runs at the start of an hour):
+#     runs a 3-hop Playwright burst from HOP_SEED_URL, wakes the Render Free service, and sends
+#     the learning to the Dual Bridge (POST /bridge/peer-sync, action=inject_learning).
+#   - Manual runs (GitHub Mobile or web: Actions -> Run workflow): optional seed_url / objective.
+#
+# Repository secrets:
+#   DUAL_BRIDGE_URL     = https://<your-service>.onrender.com   (no trailing slash)   [required]
+#   DUAL_BRIDGE_API_KEY = the same value as DUAL_BRIDGE_API_KEY in Render             [required]
+#   HOP_SEED_URL        = starting page for the 3 hops (default https://news.ycombinator.com)
+
 on:
   schedule:
-    - cron: "0 * * * *"
+    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       seed_url:
@@ -14,24 +25,39 @@ on:
         required: false
         default: "Discover high-signal links, trends, and opportunities"
 
+concurrency:
+  group: playwright-hops-worker
+  cancel-in-progress: false
+
 jobs:
   playwright-hop-burst:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+
+      - name: Check bridge secrets
+        env:
+          DUAL_BRIDGE_URL: ${{ secrets.DUAL_BRIDGE_URL }}
+          DUAL_BRIDGE_API_KEY: ${{ secrets.DUAL_BRIDGE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DUAL_BRIDGE_URL" ] || [ -z "$DUAL_BRIDGE_API_KEY" ]; then
+            echo "::error::Missing repository secret DUAL_BRIDGE_URL or DUAL_BRIDGE_API_KEY"
+            exit 1
+          fi
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install Playwright 1.66+ & httpx2
+      - name: Install Playwright & httpx2
         run: |
           pip install --upgrade pip
           pip install "playwright>=1.66.1" httpx2
-          playwright install chromium
+          playwright install --with-deps chromium
 
       - name: Wake Dual Bridge & Execute 3-Hop Playwright Burst
         env:
@@ -48,6 +74,21 @@ jobs:
           api_key = os.environ["DUAL_BRIDGE_API_KEY"]
           seed_url = os.environ["HOP_SEED_URL"]
           objective = os.environ["HOP_OBJECTIVE"]
+
+          async def wake_bridge(client):
+              """Wake Render Free (cold start can take ~60s) and confirm /health answers."""
+              last_error = None
+              for attempt in range(1, 7):
+                  try:
+                      resp = await client.get(f"{bridge_url}/health", timeout=30.0)
+                      resp.raise_for_status()
+                      print(f"Bridge awake (attempt {attempt}):", resp.json())
+                      return
+                  except Exception as exc:
+                      last_error = exc
+                      print(f"Wake attempt {attempt}/6 failed: {exc}")
+                      await asyncio.sleep(10)
+              raise RuntimeError(f"Bridge did not answer /health: {last_error}")
 
           async def run_hops():
               hops = []
@@ -74,8 +115,9 @@ jobs:
                   await browser.close()
 
               learning_text = f"Objective: {objective} | " + " || ".join(hops)
+              print("Hops:", *hops, sep="\n  ")
               async with httpx2.AsyncClient(timeout=90.0) as client:
-                  await client.get(f"{bridge_url}/health")
+                  await wake_bridge(client)
                   resp = await client.post(
                       f"{bridge_url}/bridge/peer-sync",
                       headers={"x-api-key": api_key},
@@ -89,6 +131,7 @@ jobs:
                           },
                       },
                   )
+                  print("HTTP", resp.status_code, resp.text[:500])
                   resp.raise_for_status()
                   print("Dual Bridge sync OK:", resp.json())
 
