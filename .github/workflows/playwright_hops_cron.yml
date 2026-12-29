@@ -1,0 +1,96 @@
+name: 24x7 Playwright Hops & Learn Worker
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+    inputs:
+      seed_url:
+        description: "Optional override URL for this Hop run"
+        required: false
+        default: ""
+      objective:
+        description: "Objective for the Brain & Hops engine"
+        required: false
+        default: "Discover high-signal links, trends, and opportunities"
+
+jobs:
+  playwright-hop-burst:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright 1.66+ & httpx2
+        run: |
+          pip install --upgrade pip
+          pip install "playwright>=1.66.1" httpx2
+          playwright install chromium
+
+      - name: Wake Dual Bridge & Execute 3-Hop Playwright Burst
+        env:
+          DUAL_BRIDGE_URL: ${{ secrets.DUAL_BRIDGE_URL }}
+          DUAL_BRIDGE_API_KEY: ${{ secrets.DUAL_BRIDGE_API_KEY }}
+          HOP_SEED_URL: ${{ github.event.inputs.seed_url || secrets.HOP_SEED_URL || 'https://news.ycombinator.com' }}
+          HOP_OBJECTIVE: ${{ github.event.inputs.objective || 'Discover high-signal links, trends, and opportunities' }}
+        run: |
+          python - << 'EOF'
+          import asyncio, os, httpx2
+          from playwright.async_api import async_playwright
+
+          bridge_url = os.environ["DUAL_BRIDGE_URL"].rstrip("/")
+          api_key = os.environ["DUAL_BRIDGE_API_KEY"]
+          seed_url = os.environ["HOP_SEED_URL"]
+          objective = os.environ["HOP_OBJECTIVE"]
+
+          async def run_hops():
+              hops = []
+              visited = set()
+              current = seed_url
+
+              async with async_playwright() as p:
+                  browser = await p.chromium.launch(headless=True)
+                  page = await browser.new_page()
+                  for depth in range(1, 4):
+                      if not current or current in visited:
+                          break
+                      visited.add(current)
+                      await page.goto(current, wait_until="domcontentloaded", timeout=25000)
+                      title = (await page.title()).strip()
+                      links = await page.eval_on_selector_all(
+                          "a[href^='http']",
+                          "els => els.slice(0, 20).map(e => ({text: (e.innerText||'').trim(), href: e.href}))",
+                      )
+                      fresh = [l for l in links if l["href"] not in visited and l["text"]]
+                      nxt = fresh[0]["href"] if fresh else current
+                      hops.append(f"Hop {depth}: '{title[:70]}' -> {len(fresh)} links (next: {nxt})")
+                      current = nxt
+                  await browser.close()
+
+              learning_text = f"Objective: {objective} | " + " || ".join(hops)
+              async with httpx2.AsyncClient(timeout=90.0) as client:
+                  await client.get(f"{bridge_url}/health")
+                  resp = await client.post(
+                      f"{bridge_url}/bridge/peer-sync",
+                      headers={"x-api-key": api_key},
+                      json={
+                          "peer_ai_name": "github_actions_playwright_worker",
+                          "action": "inject_learning",
+                          "payload": {
+                              "key": "gh_actions_hop_latest",
+                              "text": learning_text[:1200],
+                              "confidence": 0.9,
+                          },
+                      },
+                  )
+                  resp.raise_for_status()
+                  print("Dual Bridge sync OK:", resp.json())
+
+          asyncio.run(run_hops())
+          EOF
